@@ -177,6 +177,51 @@ def lookup_old_state(queue, id: str) -> Optional[TemplateState]:
     return queue[1].get(id, None)
 
 
+def build_rpc_url(node_url: str, node_username: str, node_password: str, node_port: int) -> str:
+    """Build a legacy RPC URL, or pass through a full URL.
+
+    The original script accepted host/user/pass/port.  The NiPoPoW canary needs
+    full URLs so template fetches can go to the local verifier proxy while block
+    submits go directly to the node RPC.
+    """
+
+    if node_url.startswith("http://") or node_url.startswith("https://"):
+        return node_url
+    if node_username or node_password:
+        auth = f"{node_username}:{node_password}@"
+    else:
+        auth = ""
+    return f"http://{auth}{node_url}:{node_port}"
+
+
+def sanitize_rpc_url(raw: str) -> str:
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.username or parsed.password:
+        netloc = parsed.hostname or ""
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+async def post_json_rpc(rpc_url: str, method: str, params: list, verbose: bool, label: str):
+    data = {
+        "jsonrpc": "2.0",
+        "id": "0",
+        "method": method,
+        "params": params,
+    }
+    headers = {"Content-Type": "application/json"}
+    async with ClientSession() as session:
+        async with session.post(rpc_url, data=json.dumps(data), headers=headers) as resp:
+            response_text = await resp.text()
+            if verbose:
+                print(f"{label} response status: {resp.status}")
+                print(f"{label} response content-type: {resp.content_type}")
+                print(f"{label} response: {response_text[:500]}")
+            return json.loads(response_text)
+
+
 class StratumSession(RPCSession):
     def __init__(
         self,
@@ -184,10 +229,9 @@ class StratumSession(RPCSession):
         old_states,
         testnet: bool,
         verbose: bool,
-        node_url: str,
-        node_username: str,
-        node_password: str,
-        node_port: int,
+        template_rpc_url: str,
+        submit_rpc_url: str,
+        submit_method: str,
         transport,
     ):
         connection = JSONRPCConnection(JSONRPCAutoDetect)
@@ -198,10 +242,9 @@ class StratumSession(RPCSession):
 
         self._old_states = old_states
 
-        self._node_url = node_url
-        self._node_username = node_username
-        self._node_password = node_password
-        self._node_port = node_port
+        self._template_rpc_url = template_rpc_url
+        self._submit_rpc_url = submit_rpc_url
+        self._submit_method = submit_method
 
         self.name = None
 
@@ -289,53 +332,46 @@ class StratumSession(RPCSession):
         if not block_hex.startswith("0x"):
             block_hex = "0x" + block_hex
 
-        data = {
-            "jsonrpc": "2.0",
-            "id": "0",
-            "method": "quai_submitBlock",
-            "params": [block_hex],
-        }
-        headers = {"Content-Type": "application/json"}
-        async with ClientSession() as session:
-            async with session.post(
-                f"http://{self._node_username}:{self._node_password}@{self._node_url}:{self._node_port}",
-                data=json.dumps(data),
-                headers=headers,
-            ) as resp:
-                json_resp = await resp.json()
+        json_resp = await post_json_rpc(
+            self._submit_rpc_url,
+            self._submit_method,
+            [block_hex],
+            self._verbose,
+            "SubmitBlock",
+        )
 
-                with open(
-                    f"./submit_history/{state.height}_{state.job_counter}.txt", "w"
-                ) as f:
-                    data = f"Response:\n{json.dumps(json_resp, indent=2)}\n\nState:\n{state.__repr__()}"
-                    f.write(data)
+        with open(
+            f"./submit_history/{state.height}_{state.job_counter}.txt", "w"
+        ) as f:
+            data = f"Method:\n{self._submit_method}\n\nResponse:\n{json.dumps(json_resp, indent=2)}\n\nState:\n{state.__repr__()}"
+            f.write(data)
 
-                if self._verbose:
-                    print(json_resp)
+        if self._verbose:
+            print(json_resp)
 
-                if json_resp.get("error", None):
-                    raise RPCError(20, json_resp["error"])
+        if json_resp.get("error", None):
+            raise RPCError(20, json_resp["error"])
 
-                result = json_resp.get("result", None)
-                if self._verbose:
-                    if result == "inconclusive":
-                        # inconclusive - valid submission but other block may be better, etc.
-                        print("Valid block but inconclusive")
-                    elif result == "duplicate":
-                        print("Valid block but duplicate")
-                    elif result == "duplicate-inconclusive":
-                        print("Valid block but duplicate-inconclusive")
-                    elif result == "inconclusive-not-best-prevblk":
-                        print("Valid block but inconclusive-not-best-prevblk")
+        result = json_resp.get("result", None)
+        if self._verbose:
+            if result == "inconclusive":
+                # inconclusive - valid submission but other block may be better, etc.
+                print("Valid block but inconclusive")
+            elif result == "duplicate":
+                print("Valid block but duplicate")
+            elif result == "duplicate-inconclusive":
+                print("Valid block but duplicate-inconclusive")
+            elif result == "inconclusive-not-best-prevblk":
+                print("Valid block but inconclusive-not-best-prevblk")
 
-                if result not in (
-                    None,
-                    "inconclusive",
-                    "duplicate",
-                    "duplicate-inconclusive",
-                    "inconclusive-not-best-prevblk",
-                ):
-                    raise RPCError(20, json_resp["result"])
+        if result not in (
+            None,
+            "inconclusive",
+            "duplicate",
+            "duplicate-inconclusive",
+            "inconclusive-not-best-prevblk",
+        ):
+            raise RPCError(20, json_resp["result"])
 
         # Use the height from state directly
         msg = f"Found block (may or may not be accepted by the chain): {state.height}"
@@ -350,10 +386,7 @@ class StratumSession(RPCSession):
             self._old_states,
             20,  # drop_after - same as the store value in main
             self._verbose,
-            self._node_url,
-            self._node_username,
-            self._node_password,
-            self._node_port,
+            self._template_rpc_url,
             force_update=True,  # Force new work even if height hasn't changed
         )
 
@@ -402,236 +435,212 @@ async def stateUpdater(
     old_states,
     drop_after,
     verbose,
-    node_url: str,
-    node_username: str,
-    node_password: str,
-    node_port: int,
+    template_rpc_url: str,
     force_update: bool = False,
 ):
-    data = {"jsonrpc": "2.0", "id": "0", "method": "quai_getBlockTemplate", "params": []}
-    headers = {"Content-Type": "application/json"}
-    async with ClientSession() as session:
-        async with session.post(
-            f"http://{node_username}:{node_password}@{node_url}:{node_port}",
-            data=json.dumps(data),
-            headers=headers,
-        ) as resp:
-            try:
-                if verbose:
-                    print(f"GetBlockTemplate response status: {resp.status}")
-                    print(f"GetBlockTemplate response content-type: {resp.content_type}")
+    try:
+        json_obj = await post_json_rpc(
+            template_rpc_url,
+            "quai_getBlockTemplate",
+            [],
+            verbose,
+            "GetBlockTemplate",
+        )
+        if json_obj.get("error", None):
+            raise Exception(json_obj.get("error", None))
 
-                # Try to get response text first to debug
-                response_text = await resp.text()
-                if verbose:
-                    print(f"GetBlockTemplate response: {response_text[:500]}")  # Print first 500 chars
+        version_int: int = int(json_obj["result"]["version"], 16) if isinstance(json_obj["result"]["version"], str) else json_obj["result"]["version"]
+        height_int: int = int(json_obj["result"]["height"], 16) if isinstance(json_obj["result"]["height"], str) else json_obj["result"]["height"]
+        bits_hex: str = json_obj["result"]["bits"]
+        if isinstance(bits_hex, str) and bits_hex.startswith("0x"):
+            bits_hex = bits_hex[2:]
+        # Ensure bits_hex has even length for fromhex() and is 8 chars (4 bytes)
+        bits_hex = bits_hex.zfill(8)
 
-                json_obj = json.loads(response_text)
-                if json_obj.get("error", None):
-                    raise Exception(json_obj.get("error", None))
+        if verbose:
+            print(f"Parsed version: {version_int}, height: {height_int}, bits: {bits_hex}")
+        prev_hash_hex: str = json_obj["result"]["previousblockhash"]
+        if prev_hash_hex.startswith("0x"):
+            prev_hash_hex = prev_hash_hex[2:]
 
-                version_int: int = int(json_obj["result"]["version"], 16) if isinstance(json_obj["result"]["version"], str) else json_obj["result"]["version"]
-                height_int: int = int(json_obj["result"]["height"], 16) if isinstance(json_obj["result"]["height"], str) else json_obj["result"]["height"]
-                bits_hex: str = json_obj["result"]["bits"]
-                if isinstance(bits_hex, str) and bits_hex.startswith("0x"):
-                    bits_hex = bits_hex[2:]
-                # Ensure bits_hex has even length for fromhex() and is 8 chars (4 bytes)
-                bits_hex = bits_hex.zfill(8)
+        # Quai format doesn't have transactions list, witness commitment, or nested coinbaseaux
+        txs_list: List = json_obj["result"].get("transactions", [])
+        witness_hex: str = json_obj["result"].get("default_witness_commitment", "")
 
-                if verbose:
-                    print(f"Parsed version: {version_int}, height: {height_int}, bits: {bits_hex}")
-                prev_hash_hex: str = json_obj["result"]["previousblockhash"]
-                if prev_hash_hex.startswith("0x"):
-                    prev_hash_hex = prev_hash_hex[2:]
+        target_hex: str = json_obj["result"]["target"]
+        if target_hex.startswith("0x"):
+            target_hex = target_hex[2:]
 
-                # Quai format doesn't have transactions list, witness commitment, or nested coinbaseaux
-                txs_list: List = json_obj["result"].get("transactions", [])
-                witness_hex: str = json_obj["result"].get("default_witness_commitment", "")
+        merkle_branch: List = json_obj["result"].get("merkleBranch", [])
+        state.merkle_branch = [bytes.fromhex(h)[::-1] for h in merkle_branch]
 
-                target_hex: str = json_obj["result"]["target"]
-                if target_hex.startswith("0x"):
-                    target_hex = target_hex[2:]
+        coinb1: str = json_obj["result"].get("coinb1", "")
+        coinb2: str = json_obj["result"].get("coinb2", "")
 
-                merkle_branch: List = json_obj["result"].get("merkleBranch", [])
-                state.merkle_branch = [bytes.fromhex(h)[::-1] for h in merkle_branch]
+        if coinb1.startswith("0x"):
+            coinb1 = coinb1[2:]
+        if coinb2.startswith("0x"):
+            coinb2 = coinb2[2:]
 
-                coinb1: str = json_obj["result"].get("coinb1", "")
-                coinb2: str = json_obj["result"].get("coinb2", "")
+        state.coinb1 = coinb1
+        state.coinb2 = coinb2
 
-                if coinb1.startswith("0x"):
-                    coinb1 = coinb1[2:]
-                if coinb2.startswith("0x"):
-                    coinb2 = coinb2[2:]
+        ts = int(time.time())
+        new_witness = witness_hex != state.current_commitment
+        state.current_commitment = witness_hex
+        state.target = target_hex
+        state.bits = bits_hex
+        state.version = version_int
+        state.prevHash = bytes.fromhex(prev_hash_hex)[::-1]
 
-                state.coinb1 = coinb1
-                state.coinb2 = coinb2
+        new_block = False
+        original_state = None
 
-                ts = int(time.time())
-                new_witness = witness_hex != state.current_commitment
-                state.current_commitment = witness_hex
-                state.target = target_hex
-                state.bits = bits_hex
-                state.version = version_int
-                state.prevHash = bytes.fromhex(prev_hash_hex)[::-1]
+        # The following will only change when there is a new block.
+        if state.height == -1 or state.height != height_int:
+            original_state = deepcopy(state)
+            if verbose:
+                print("New block, update state")
+            new_block = True
 
-                new_block = False
-
-                original_state = None
-
-                # The following will only change when there is a new block.
-                # Force update is unnecessary
-                if state.height == -1 or state.height != height_int:
-                    original_state = deepcopy(state)
-                    # New block, update everything
+            # Generate seed hash #
+            if state.height == -1 or height_int > state.height:
+                if not state.seedHash:
+                    seed_hash = bytes(32)
+                    for _ in range(height_int // KAWPOW_EPOCH_LENGTH):
+                        k = sha3.keccak_256()
+                        k.update(seed_hash)
+                        seed_hash = k.digest()
                     if verbose:
-                        print("New block, update state")
-                    new_block = True
-
-                    # Generate seed hash #
-                    if state.height == -1 or height_int > state.height:
-                        if not state.seedHash:
-                            seed_hash = bytes(32)
-                            for _ in range(height_int // KAWPOW_EPOCH_LENGTH):
-                                k = sha3.keccak_256()
-                                k.update(seed_hash)
-                                seed_hash = k.digest()
-                            if verbose:
-                                print(f"Initialized seedhash to {seed_hash.hex()}")
-                            state.seedHash = seed_hash
-                        elif state.height % KAWPOW_EPOCH_LENGTH == 0:
-                            # Hashing is expensive, so want use the old val
-                            k = sha3.keccak_256()
-                            k.update(state.seedHash)
-                            seed_hash = k.digest()
-                            if verbose:
-                                print(f"updated seed hash to {seed_hash.hex()}")
-                            state.seedHash = seed_hash
-                    elif state.height > height_int:
-                        # Maybe a chain reorg?
-
-                        # If the difference between heights is greater than how far we are into the epoch
-                        if (
-                            state.height % KAWPOW_EPOCH_LENGTH
-                            - (state.height - height_int)
-                            < 0
-                        ):
-                            # We must go back an epoch; recalc
-                            seed_hash = bytes(32)
-                            for _ in range(height_int // KAWPOW_EPOCH_LENGTH):
-                                k = sha3.keccak_256()
-                                k.update(seed_hash)
-                                seed_hash = k.digest()
-                            if verbose:
-                                print(f"Reverted seedhash to {seed_hash}")
-                            state.seedHash = seed_hash
-
-                    # Done with seed hash #
-                    state.height = height_int
-
-                # The following occurs during both new blocks & new txs & nothing happens for 60s (magic number)
-                # OR when force_update is True (e.g., after block submission)
+                        print(f"Initialized seedhash to {seed_hash.hex()}")
+                    state.seedHash = seed_hash
+                elif state.height % KAWPOW_EPOCH_LENGTH == 0:
+                    # Hashing is expensive, so want use the old val
+                    k = sha3.keccak_256()
+                    k.update(state.seedHash)
+                    seed_hash = k.digest()
+                    if verbose:
+                        print(f"updated seed hash to {seed_hash.hex()}")
+                    state.seedHash = seed_hash
+            elif state.height > height_int:
+                # Maybe a chain reorg?
                 if (
-                    new_block
-                    or new_witness
-                    or state.timestamp + 60 < ts
-                    or force_update
+                    state.height % KAWPOW_EPOCH_LENGTH
+                    - (state.height - height_int)
+                    < 0
                 ):
-                    # Generate coinbase #
+                    # We must go back an epoch; recalc
+                    seed_hash = bytes(32)
+                    for _ in range(height_int // KAWPOW_EPOCH_LENGTH):
+                        k = sha3.keccak_256()
+                        k.update(seed_hash)
+                        seed_hash = k.digest()
+                    if verbose:
+                        print(f"Reverted seedhash to {seed_hash}")
+                    state.seedHash = seed_hash
 
-                    if original_state is None:
-                        original_state = deepcopy(state)
+            # Done with seed hash #
+            state.height = height_int
 
-                    # Create coinbase tx
-                    state.coinbase_tx = bytes.fromhex(state.coinb1) + bytes.fromhex(state.extraNonce1) + bytes.fromhex(state.extraNonce2) + bytes.fromhex(state.coinb2)
+        # The following occurs during both new blocks & new txs & nothing happens for 60s
+        # OR when force_update is True (e.g., after block submission)
+        if (
+            new_block
+            or new_witness
+            or state.timestamp + 60 < ts
+            or force_update
+        ):
+            if original_state is None:
+                original_state = deepcopy(state)
 
-                    state.coinbase_txid = dsha256(state.coinbase_tx)
+            # Create coinbase tx
+            state.coinbase_tx = bytes.fromhex(state.coinb1) + bytes.fromhex(state.extraNonce1) + bytes.fromhex(state.extraNonce2) + bytes.fromhex(state.coinb2)
+            state.coinbase_txid = dsha256(state.coinbase_tx)
 
-                    # Create merkle & update txs
-                    txids = [state.coinbase_txid]
-                    incoming_txs = []
-                    for tx_data in txs_list:
-                        incoming_txs.append(tx_data["data"])
-                        txids.append(bytes.fromhex(tx_data["txid"])[::-1])
-                    state.externalTxs = incoming_txs
-                    merkle = merkle_from_txids(txids)
+            # Create merkle & update txs
+            txids = [state.coinbase_txid]
+            incoming_txs = []
+            for tx_data in txs_list:
+                incoming_txs.append(tx_data["data"])
+                txids.append(bytes.fromhex(tx_data["txid"])[::-1])
+            state.externalTxs = incoming_txs
+            merkle = merkle_from_txids(txids)
 
-                    # Done create merkle & update txs
+            state.header = (
+                version_int.to_bytes(4, "little")
+                + state.prevHash
+                + merkle
+                + ts.to_bytes(4, "little")
+                + bytes.fromhex(bits_hex)[::-1]
+                + state.height.to_bytes(4, "little")
+            )
 
-                    state.header = (
-                        version_int.to_bytes(4, "little")
-                        + state.prevHash
-                        + merkle
-                        + ts.to_bytes(4, "little")
-                        + bytes.fromhex(bits_hex)[::-1]
-                        + state.height.to_bytes(4, "little")
-                    )
+            state.headerHash = dsha256(state.header)[::-1].hex()
+            state.timestamp = ts
 
-                    state.headerHash = dsha256(state.header)[::-1].hex()
-                    state.timestamp = ts
+            state.job_counter += 1
+            add_old_state_to_queue(old_states, original_state, drop_after)
 
-                    state.job_counter += 1
-                    add_old_state_to_queue(old_states, original_state, drop_after)
-
-                    for session in state.all_sessions:
-                        print(f"[NOTIFY] Sending mining.notify to existing session: {session}")
-                        print(f"  job_id: {hex(state.job_counter)[2:]}")
-                        print(f"  headerHash: {state.headerHash}")
-                        print(f"  seedHash: {state.seedHash.hex()}")
-                        print(f"  target: {target_hex}")
-                        print(f"  clean_jobs: True")
-                        print(f"  height: {state.height}")
-                        print(f"  bits: {bits_hex}")
-                        await session.send_notification(
-                            "mining.set_target", (target_hex,)
-                        )
-                        await session.send_notification(
-                            "mining.notify",
-                            (
-                                hex(state.job_counter)[2:],
-                                state.headerHash,
-                                state.seedHash.hex(),
-                                target_hex,
-                                True,
-                                state.height,
-                                bits_hex,
-                            ),
-                        )
-
-                for session in state.new_sessions:
-                    state.all_sessions.add(session)
-                    print(f"[NOTIFY] Sending mining.notify to NEW session: {session}")
-                    print(f"  job_id: {hex(state.job_counter)[2:]}")
-                    print(f"  headerHash: {state.headerHash}")
-                    print(f"  seedHash: {state.seedHash.hex()}")
-                    print(f"  target: {target_hex}")
-                    print(f"  clean_jobs: True")
-                    print(f"  height: {state.height}")
-                    print(f"  bits: {bits_hex}")
-                    await session.send_notification("mining.set_target", (target_hex,))
-                    await session.send_notification(
-                        "mining.notify",
-                        (
-                            hex(state.job_counter)[2:],
-                            state.headerHash,
-                            state.seedHash.hex(),
-                            target_hex,
-                            True,
-                            state.height,
-                            bits_hex,
-                        ),
-                    )
-
-                state.new_sessions.clear()
-
-            except Exception as e:
-                print(f"Failed to query blocktemplate from node: {e}")
-                import traceback
-
-                traceback.print_exc()
-                print(
-                    "Sleeping for 5 seconds before retry."
+            for session in state.all_sessions:
+                print(f"[NOTIFY] Sending mining.notify to existing session: {session}")
+                print(f"  job_id: {hex(state.job_counter)[2:]}")
+                print(f"  headerHash: {state.headerHash}")
+                print(f"  seedHash: {state.seedHash.hex()}")
+                print(f"  target: {target_hex}")
+                print(f"  clean_jobs: True")
+                print(f"  height: {state.height}")
+                print(f"  bits: {bits_hex}")
+                await session.send_notification(
+                    "mining.set_target", (target_hex,)
                 )
-                await asyncio.sleep(5)
+                await session.send_notification(
+                    "mining.notify",
+                    (
+                        hex(state.job_counter)[2:],
+                        state.headerHash,
+                        state.seedHash.hex(),
+                        target_hex,
+                        True,
+                        state.height,
+                        bits_hex,
+                    ),
+                )
+
+        for session in state.new_sessions:
+            state.all_sessions.add(session)
+            print(f"[NOTIFY] Sending mining.notify to NEW session: {session}")
+            print(f"  job_id: {hex(state.job_counter)[2:]}")
+            print(f"  headerHash: {state.headerHash}")
+            print(f"  seedHash: {state.seedHash.hex()}")
+            print(f"  target: {target_hex}")
+            print(f"  clean_jobs: True")
+            print(f"  height: {state.height}")
+            print(f"  bits: {bits_hex}")
+            await session.send_notification("mining.set_target", (target_hex,))
+            await session.send_notification(
+                "mining.notify",
+                (
+                    hex(state.job_counter)[2:],
+                    state.headerHash,
+                    state.seedHash.hex(),
+                    target_hex,
+                    True,
+                    state.height,
+                    bits_hex,
+                ),
+            )
+
+        state.new_sessions.clear()
+
+    except Exception as e:
+        print(f"Failed to query blocktemplate from node: {e}")
+        import traceback
+
+        traceback.print_exc()
+        print(
+            "Sleeping for 5 seconds before retry."
+        )
+        await asyncio.sleep(5)
 
 
 if __name__ == "__main__":
@@ -653,6 +662,16 @@ if __name__ == "__main__":
     node_password = urllib.parse.quote(str(sys.argv[4]), safe="")
     node_port = int(sys.argv[5])
     should_listen_externaly = check_bool(sys.argv[6])
+    legacy_rpc_url = build_rpc_url(node_url, node_username, node_password, node_port)
+    template_rpc_url = os.environ.get("QUAI_TEMPLATE_RPC_URL", legacy_rpc_url).strip()
+    submit_rpc_url = os.environ.get("QUAI_SUBMIT_RPC_URL", legacy_rpc_url).strip()
+    # Quai KAWPOW submit is the default for this adapter; set
+    # QUAI_SUBMIT_METHOD=quai_submitBlock to force the legacy submit method.
+    submit_method = os.environ.get("QUAI_SUBMIT_METHOD", "quai_submitKawpowBlock").strip()
+    listen_host = os.environ.get("STRATUM_LISTEN_HOST", "").strip()
+    update_interval = float(os.environ.get("STRATUM_UPDATE_INTERVAL", "0.5"))
+    if update_interval <= 0:
+        raise ValueError("STRATUM_UPDATE_INTERVAL must be positive")
     testnet = False
     verbose = False
     if len(sys.argv) > 7:
@@ -665,6 +684,10 @@ if __name__ == "__main__":
         os.mkdir("./submit_history")
 
     print("Starting stratum converter")
+    print(f"Template RPC: {sanitize_rpc_url(template_rpc_url)}")
+    print(f"Submit RPC: {sanitize_rpc_url(submit_rpc_url)} ({submit_method})")
+    print(f"Stratum listen host: {listen_host or ('0.0.0.0' if should_listen_externaly else '127.0.0.1')}")
+    print(f"Template update interval: {update_interval}s")
 
     # The shared state
     state = TemplateState()
@@ -679,10 +702,9 @@ if __name__ == "__main__":
         historical_states,
         testnet,
         verbose,
-        node_url,
-        node_username,
-        node_password,
-        node_port,
+        template_rpc_url,
+        submit_rpc_url,
+        submit_method,
     )
 
     async def updateState():
@@ -692,19 +714,16 @@ if __name__ == "__main__":
                 historical_states,
                 store,
                 verbose,
-                node_url,
-                node_username,
-                node_password,
-                node_port,
+                template_rpc_url,
             )
-            # Check for new blocks / new transactions every 0.1 seconds
+            # Check for new blocks / new transactions on a bounded cadence.
             # stateUpdater should fast fail if no differences
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(update_interval)
 
     async def beginServing():
         server = await serve_rs(
             session_generator,
-            None if should_listen_externaly else "127.0.0.1",
+            listen_host or (None if should_listen_externaly else "127.0.0.1"),
             proxy_port,
             reuse_address=True,
         )
